@@ -7,7 +7,10 @@ import logging
 from logging.handlers import RotatingFileHandler
 import shutil
 import subprocess
+import fcntl
 import re
+import tempfile
+import unicodedata
 from pathlib import Path
 
 import spotipy
@@ -145,13 +148,33 @@ class SpotifyClient:
         while results:
             for item in results['items']:
                 if item and item['owner']['id'] == self.username:
-                    full_map[item['name']] = {
+                    name = item['name']
+                    if name in full_map:
+                        short_id = item['id'][:6]
+                        logging.warning(
+                            f"⚠️ Duplicate playlist name '{name}' detected; disambiguating as '{name} ({short_id})'."
+                        )
+                        name = f"{name} ({short_id})"
+                    full_map[name] = {
                         "url": item['external_urls']['spotify'],
                         "snapshot_id": item['snapshot_id'],
                         "track_count": item['tracks']['total']
                     }
             results = self.sp.next(results) if results['next'] else None
         return full_map
+
+class RateLimitLogHandler(logging.Handler):
+    """Detects HTTP 429 / rate-limit errors logged internally by spotdl/yt-dlp."""
+
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self.rate_limited = False
+
+    def emit(self, record):
+        msg = self.format(record) if self.formatter else record.getMessage()
+        if "429" in msg or "Too Many Requests" in msg:
+            self.rate_limited = True
+
 
 class SpotdlSync:
     def __init__(self, audio_format="m4a", bitrate="disable"):
@@ -198,13 +221,104 @@ class SpotdlSync:
                 continue
             song_artists = clean_artist(' '.join(s.artists if s.artists else [s.artist]))
             matched = False
-            for file_artists, _ in candidates:
-                if not song_artists or not file_artists or (song_artists & file_artists):
-                    matched = True
-                    break
+            if song_artists:
+                for file_artists, f_path in candidates:
+                    if file_artists and (song_artists & file_artists):
+                        matched = True
+                        break
+                    if not file_artists:
+                        song_stem_norm = normalize_string(
+                            f"{' '.join(s.artists if s.artists else [s.artist])} - {s.name}"
+                        )
+                        if normalize_string(f_path.stem) == song_stem_norm:
+                            matched = True
+                            break
+            else:
+                song_stem_norm = normalize_string(s.name)
+                matched = any(normalize_string(f_path.stem) == song_stem_norm for _, f_path in candidates)
             if not matched:
                 missing.append(s)
         return missing
+
+    def _save_snapshot_entry(self, playlist_name, item, local_map):
+        """
+        Atomically merges a single playlist snapshot entry into MAP_FILE under a file lock
+        so concurrent runs cannot clobber each other's updates or share a temp path.
+        """
+        MAP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = MAP_FILE.with_suffix(".lock")
+        with open(lock_path, "w") as lock_f:
+            fcntl.flock(lock_f, fcntl.LOCK_EX)
+            try:
+                merged_map = {}
+                if MAP_FILE.exists():
+                    with open(MAP_FILE, "r") as f:
+                        merged_map = json.load(f)
+                merged_map[playlist_name] = item
+                local_map[playlist_name] = item
+
+                fd, tmp_name = tempfile.mkstemp(dir=MAP_FILE.parent, prefix=".snapshot_map_", suffix=".tmp")
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w") as f:
+                        json.dump(merged_map, f, indent=4, sort_keys=True)
+                    tmp_path.replace(MAP_FILE)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+            finally:
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+
+    def _download_missing_songs(self, spotdl_instance, missing_songs):
+        """
+        Downloads missing songs in rate-limited batches.
+        Returns (newly_downloaded_count, download_errors, rate_limited).
+        """
+        newly_downloaded_count = 0
+        download_errors = 0
+        chunk_size = 25
+        total_chunks = (len(missing_songs) + chunk_size - 1) // chunk_size
+
+        spotdl_logger = logging.getLogger("spotdl")
+        rate_limit_handler = RateLimitLogHandler()
+        spotdl_logger.addHandler(rate_limit_handler)
+
+        try:
+            for chunk_idx in range(0, len(missing_songs), chunk_size):
+                chunk = missing_songs[chunk_idx:chunk_idx + chunk_size]
+                chunk_num = (chunk_idx // chunk_size) + 1
+
+                logging.info(
+                    f"⬇️ Processing batch {chunk_num}/{total_chunks} "
+                    f"({len(chunk)} tracks)..."
+                )
+
+                results = spotdl_instance.download_songs(chunk)
+                successful_in_chunk = sum(1 for _, path in results if path is not None)
+                failed_songs = [song for song, path in results if path is None]
+                # Account for any songs omitted from results as well
+                failed_in_chunk = max(len(failed_songs), len(chunk) - successful_in_chunk)
+
+                newly_downloaded_count += successful_in_chunk
+                download_errors += failed_in_chunk
+
+                if failed_in_chunk > 0:
+                    for song in failed_songs:
+                        logging.warning(f"⚠️ Failed to download: {song.display_name}")
+                    logging.warning(
+                        f"⚠️ Batch {chunk_num}/{total_chunks}: "
+                        f"{successful_in_chunk} downloaded, {failed_in_chunk} failed."
+                    )
+
+                if rate_limit_handler.rate_limited:
+                    return newly_downloaded_count, download_errors, True
+
+                if chunk_idx + chunk_size < len(missing_songs):
+                    self.visual_countdown(random.uniform(3, 6), "Batch Rate Limit Cooldown")
+        finally:
+            spotdl_logger.removeHandler(rate_limit_handler)
+
+        return newly_downloaded_count, download_errors, False
 
     def run(self):
 
@@ -245,7 +359,11 @@ class SpotdlSync:
             track_count = target.get('track_count', '?')
             print(f"  {i:2}. {status} {name[:30]:<30} ({track_count} tracks)")
         
-        choice = input(f"\nSelect 0, F, D, or 1-{len(all_names)}: ").strip().lower()
+        try:
+            choice = input(f"\nSelect 0, F, D, or 1-{len(all_names)}: ").strip().lower()
+        except EOFError:
+            logging.warning("⚠️ No interactive input available (EOF). Exiting.")
+            return
 
         queue = []
         force_mode = False
@@ -312,34 +430,24 @@ class SpotdlSync:
                 download_errors = 0
 
                 if missing_songs:
-                    chunk_size = 25
-                    for chunk_idx in range(0, len(missing_songs), chunk_size):
-                        chunk = missing_songs[chunk_idx:chunk_idx + chunk_size]
-                        chunk_num = (chunk_idx // chunk_size) + 1
-                        total_chunks = (len(missing_songs) + chunk_size - 1) // chunk_size
-                        
-                        logging.info(
-                            f"⬇️ Processing batch {chunk_num}/{total_chunks} "
-                            f"({len(chunk)} tracks)..."
-                        )
-                        
-                        results = spotdl_instance.download_songs(chunk)
-                        successful_in_chunk = sum(1 for _, path in results if path is not None)
-                        newly_downloaded_count += successful_in_chunk
-
-                        if chunk_idx + chunk_size < len(missing_songs):
-                            self.visual_countdown(random.uniform(3, 6), "Batch Rate Limit Cooldown")
+                    newly_downloaded_count, download_errors, rate_limited = self._download_missing_songs(
+                        spotdl_instance, missing_songs
+                    )
+                    if rate_limited:
+                        logging.critical("⛔ YOUTUBE/SPOTIFY RATE LIMIT (429) detected during download. Terminating to prevent ban.")
+                        sys.exit(1)
                 else:
                     logging.info("✨ All tracks already up to date locally.")
 
                 files_after = list(playlist_dir.glob(f"*.{self.audio_format}")) + list(playlist_dir.glob("*.mp3"))
 
-                if files_after:
-                    local_map[name] = item
-                    temp_map_file = MAP_FILE.with_suffix(".tmp")
-                    with open(temp_map_file, 'w') as f: 
-                        json.dump(local_map, f, indent=4, sort_keys=True)
-                    temp_map_file.replace(MAP_FILE)
+                if download_errors > 0:
+                    logging.warning(
+                        f"⚠️ PARTIAL SYNC: {name} ({newly_downloaded_count} new, {download_errors} failed, "
+                        f"{len(files_after)} total). Snapshot not updated so failed tracks will retry on next sync.\n"
+                    )
+                elif files_after or total_playlist_songs == 0:
+                    self._save_snapshot_entry(name, item, local_map)
                     logging.info(f"✅ SUCCESS: {name} ({newly_downloaded_count} new, {len(files_after)} total)\n")
                 else:
                     logging.warning(f"⚠️ {name} completed but 0 files were saved. Snapshot not updated.\n")
@@ -379,38 +487,55 @@ def get_audio_metadata(file_path):
         logging.warning(f"⚠️ Failed to read metadata for {file_path.name}: {e}")
     return metadata
 
+def _alnum_only(s):
+    """Normalizes Unicode text and retains all Unicode alphanumeric characters."""
+    normalized = unicodedata.normalize("NFKC", s).casefold()
+    return "".join(ch for ch in normalized if ch.isalnum())
+
+
 def normalize_string(s):
     if not s:
         return ""
-    s = s.lower()
+    s = unicodedata.normalize("NFKC", s).casefold()
     # Remove text inside parentheses or brackets like "(feat. ...)" or "[Remastered]"
     s = re.sub(r'[\(\[\{][^\]\}\)]*[\)\]\}]', '', s)
-    # Remove all non-alphanumeric characters
-    s = re.sub(r'[^a-z0-9]', '', s)
-    return s
+    return _alnum_only(s)
+
+VERSION_TAG_PATTERN = re.compile(
+    r'\b(remix|vip|edit|mix|bootleg|rework|flip|instrumental|acapella|'
+    r'acoustic|live|demo|slowed|sped\s*up|nightcore|extended|radio|club|dub|version|ver)\b'
+)
+
+
+def _keep_version_bracket(match):
+    """Preserve parenthetical/bracketed version qualifiers while stripping noise tags."""
+    inner = match.group(1)
+    if VERSION_TAG_PATTERN.search(inner):
+        return f" {inner} "
+    return " "
+
 
 def clean_title(title):
+    """Normalizes a track title for matching while preserving distinct version tags."""
     if not title:
         return ""
-    s = title.lower()
+    s = unicodedata.normalize("NFKC", title).casefold()
     # Strip featuring clauses (whether in parentheses or unparenthesized)
     s = re.sub(r'[\(\[\{]?\b(feat|ft|featuring)\.?\b.*$', '', s)
-    # Strip remaining parenthetical or bracketed text
-    s = re.sub(r'[\(\[\{][^\]\}\)]*[\)\]\}]', '', s)
-    # Strip non-alphanumeric characters
-    s = re.sub(r'[^a-z0-9]', '', s)
-    return s
+    # Strip non-version parenthetical or bracketed text (e.g., "[Official Audio]", "(Remastered)")
+    s = re.sub(r'[\(\[\{]([^\]\}\)]*)[\)\]\}]', _keep_version_bracket, s)
+    return _alnum_only(s)
 
 def clean_artist(artist):
     if not artist:
         return set()
-    s = artist.lower()
+    s = unicodedata.normalize("NFKC", artist).casefold()
     s = re.sub(r'[\(\[\{]?\b(feat|ft|featuring)\.?\b.*$', '', s)
     # Split by delimiters like commas, &, and, x
     parts = re.split(r'[,&]|\bx\b|\band\b', s)
     artists = set()
     for p in parts:
-        cleaned = re.sub(r'[^a-z0-9]', '', p)
+        cleaned = _alnum_only(p)
         if cleaned:
             artists.add(cleaned)
     return artists
@@ -579,7 +704,11 @@ if __name__ == "__main__":
     print("1. M4A (Native YouTube AAC - Zero Bloat)")
     print("2. MP3 (128kbps - Size-Optimized MP3)")
     print("D. Deduplicate Tracks (Remove MP3 if exact M4A exists)")
-    fmt_input = input("Choice (1-2, D) [Default 1]: ").strip().lower()
+    try:
+        fmt_input = input("Choice (1-2, D) [Default 1]: ").strip().lower()
+    except EOFError:
+        logging.warning("⚠️ No interactive input available (EOF). Exiting.")
+        sys.exit(0)
     
     if fmt_input == 'd':
         deduplicate_tracks()
